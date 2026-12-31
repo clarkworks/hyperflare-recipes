@@ -2188,3 +2188,25 @@ def test_bvt33_plan_query_validation_run_eager_contract_and_aot_tracing(monkeypa
         src = mod_file.read_text(encoding="utf-8")
         for forbidden in ("bvt5" + "_int8", "bvt_pair" + "_int8"):
             assert forbidden not in src
+
+
+def test_bvt33_never_uses_w4a8_scratch_layout(monkeypatch):
+    decode = SimpleNamespace(
+        compile_bvt33_decode_layer=lambda *a, **kw: None,
+        init_bvt33_decode_scratch=lambda *a, **kw: None,
+    )
+    monkeypatch.setattr(pd_mod, "_b12x_decode", decode)
+    # No BVT33 layout export: single-launch is unavailable, so inspection picks the 3-stage path.
+    assert pd_mod._b12x_bvt33_decode_exports() is None
+
+    def w4a8(**_kw):
+        raise AssertionError("W4A8 layout used for bvt33")
+
+    monkeypatch.setattr(pd_mod, "W4A8DecodeLayerKernel", w4a8)
+    spec = SimpleNamespace(backend="bvt33", max_tokens=8, compile_max_tokens=8)
+    with pytest.raises(RuntimeError, match="compute_bvt33_decode_scratch_layout"):
+        pd_mod._compute_scratch_layout(spec, has_attn_fn=True, run_ffn_fn=True)
+
+    decode.compute_bvt33_decode_scratch_layout = lambda **_kw: "bvt33 layout"
+    exports = pd_mod._b12x_bvt33_decode_exports()
+    assert exports is not None and exports[3] is decode.compute_bvt33_decode_scratch_layout

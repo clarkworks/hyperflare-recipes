@@ -119,6 +119,8 @@ def _b12x_bvt33_decode_exports():
         return None
     kernel_cls = getattr(_b12x_decode, "Bvt33DecodeLayerKernel", None)
     layout_fn = getattr(_b12x_decode, "compute_bvt33_decode_scratch_layout", None)
+    if kernel_cls is None and not callable(layout_fn):
+        return None
     return (kernel_cls, compile_fn, init_fn, layout_fn)
 
 
@@ -1589,6 +1591,10 @@ def _compute_scratch_layout(
                     run_ffn_fn=run_ffn_fn,
                     num_banks=spec.num_banks,
                 )
+        raise RuntimeError(
+            "backend='bvt33' requires b12x.decode.Bvt33DecodeLayerKernel or "
+            "compute_bvt33_decode_scratch_layout"
+        )
     return W4A8DecodeLayerKernel(
         hidden_size=spec.hidden_size,
         inter_local=spec.inter_local,
@@ -1601,8 +1607,8 @@ def _compute_scratch_layout(
         world_size=spec.world_size,
         rank=0,
         max_tokens=eff_max_tokens,
-        weight_pack=("canonical_presplit" if spec.backend == "bvt33" else spec.weight_pack),
-        csf_inline=(False if spec.backend == "bvt33" else spec.csf_inline),
+        weight_pack=spec.weight_pack,
+        csf_inline=spec.csf_inline,
         transport=spec.transport,
         wire_mode=spec.wire_mode,
         has_attn_fn=has_attn_fn,

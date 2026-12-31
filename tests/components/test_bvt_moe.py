@@ -534,3 +534,37 @@ def test_deepseek41_bvt_config_block_size_policy_and_record_tensors(tmp_path: Pa
     )
     moe_mod.record_routed_expert_tensors(fake_experts)
     assert recorded == [t_codes, t_lut]
+
+
+@pytest.mark.parametrize("escape", ["../outside.bin", "sub/../../outside.bin", "absolute"])
+@pytest.mark.parametrize("field", ["manifest", "shard"])
+def test_declared_paths_must_stay_inside_checkpoint(tmp_path: Path, field: str, escape: str) -> None:
+    root = tmp_path / "ckpt"
+    _write_fake_bvt_checkpoint(root)
+    (root / "sub").mkdir()
+    outside = tmp_path / "outside.bin"
+    name = str(outside) if escape == "absolute" else escape
+    target = root / ("config.json" if field == "manifest" else "bvt_manifest.json")
+    doc = json.loads(target.read_text())
+    if field == "manifest":
+        # A valid manifest outside the checkpoint, so only the path check can reject it.
+        outside.write_bytes((root / "bvt_manifest.json").read_bytes())
+        doc["quantization_config"]["bvt_manifest"] = name
+    else:
+        outside.write_bytes(b"0" * 128)
+        doc["shards"][0]["file"] = name
+    target.write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match="must stay inside"):
+        detect_bvt_checkpoint(root)
+
+
+def test_hugging_face_cache_symlinks_are_accepted(tmp_path: Path) -> None:
+    root = tmp_path / "snapshots" / "rev"
+    _write_fake_bvt_checkpoint(root)
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    for i, path in enumerate(sorted(root.iterdir())):
+        path.rename(blobs / str(i))
+        path.symlink_to(Path("../../blobs") / str(i))
+    source = detect_bvt_checkpoint(root)
+    assert source is not None and source.layers == (3, 4)

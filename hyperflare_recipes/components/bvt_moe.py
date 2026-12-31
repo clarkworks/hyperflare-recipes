@@ -134,6 +134,20 @@ class BvtCheckpointSource:
         return entry
 
 
+def _checkpoint_file(root: Path, declared: object, *, label: str) -> Path:
+    """Join a file name declared by the checkpoint to ``root``, rejecting names that leave it.
+
+    The check is on the declared name. Resolving symlinks would reject a normal
+    Hugging Face cache, whose snapshot files link to ``../../blobs``.
+    """
+    name = Path(str(declared))
+    if name.is_absolute() or ".." in name.parts or not name.parts:
+        raise ValueError(
+            f"BVT {label} path {str(declared)!r} must stay inside the checkpoint directory {root}"
+        )
+    return root / name
+
+
 def _is_pair8k_manifest(codec_contract: str, fmt: str, codebook: str) -> bool:
     if codec_contract:
         return codec_contract in _SUPPORTED_CODEC_CONTRACTS
@@ -162,7 +176,7 @@ def detect_bvt_checkpoint(
         return None
 
     manifest_name = str(qcfg.get("bvt_manifest") or "bvt_manifest.json")
-    manifest_path = root / manifest_name
+    manifest_path = _checkpoint_file(root, manifest_name, label="manifest")
     if not manifest_path.is_file():
         raise FileNotFoundError(
             f"Checkpoint {root} declares quantization_config.quant_method=bvt "
@@ -210,6 +224,7 @@ def detect_bvt_checkpoint(
                 f"Shard (layer={li}, rank={rk}) in {manifest_path} is missing required "
                 f"key_mapping entries: {missing_keys}"
             )
+        _checkpoint_file(root, item["file"], label=f"shard (layer={li}, rank={rk})")
         entry = BvtLayerShardEntry(
             layer=li,
             rank=rk,
