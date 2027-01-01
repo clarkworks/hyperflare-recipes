@@ -1,3 +1,10 @@
+[ ] Qualify standalone DeepSeek V4.1 BVT (`quant_method == "bvt"`,
+    `bvt_pair_e4m3_v1`, `hyb_n32k64`) checkpoints on TP=4 (`I_local=576`,
+    tail-64) and in locked-environment `ignition export` + `flare run` runs
+    (TP=2 `I_local=1152` single-launch `bvt33` persistent decode and live
+    2-GPU SM120 `flare run` qualification pass against
+    `local-inference-lab/flashinfer#1006`).
+
 [ ] Qualify `voxtral` (`voxtral-mini-3b-2507` and `voxtral-small-24b-2507`) on
     multi-GPU TP2/TP4 topologies, `--kv-cache-dtype bf16` exported-core serving,
     and SM121/SM103 GPUs (single-GPU SM120 TP1 export and live `flare run`

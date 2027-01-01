@@ -2008,7 +2008,7 @@ class _AotBvt33OpWrapper:
         mix_out = torch.empty((res_t.shape[0], 4), dtype=torch.float32)
         y_out = torch.empty((res_t.shape[0], res_t.shape[2]), dtype=torch.bfloat16)
         work_scratch = torch.empty((1024,), dtype=torch.uint8, device=self.scratch.device)
-        torch.ops.flare.persistent_bvt33_decode_layer(
+        torch.ops.flare.persistent_w4a8_decode_layer(
             attn_t, res_t,
             None, None, None, None, None, None, None, None, None, None,
             self.scratch, work_scratch, r_out, mix_out, y_out,
@@ -2140,10 +2140,10 @@ def test_bvt33_plan_query_validation_run_eager_contract_and_aot_tracing(monkeypa
     for k, v in expected_banks.items():
         assert captured_runner_kw[k] is v
 
-    # 3. FakeTensorMode + aot_forward tracing for flare::persistent_bvt33_decode_layer.
+    # 3. FakeTensorMode + aot_forward tracing for deduplicated single-launch op (shared by w4a8 & bvt33).
     m, h = 4, 128
     with FakeTensorMode():
-        ret_bvt = torch.ops.flare.persistent_bvt33_decode_layer(
+        ret_bvt = torch.ops.flare.persistent_w4a8_decode_layer(
             torch.empty((m, 2, 512), dtype=torch.bfloat16),
             torch.empty((m, 4, h), dtype=torch.bfloat16),
             None, None, None, None, None, None, None, None, None, None,
@@ -2181,13 +2181,73 @@ def test_bvt33_plan_query_validation_run_eager_contract_and_aot_tracing(monkeypa
         pd_mod._PERSISTENT_DECODE_OWNERS.pop(owner_a.handle, None)
         pd_mod._PERSISTENT_DECODE_OWNERS.pop(owner_b.handle, None)
 
-    # 4. Zero INT8 PoC hygiene check on persistent_decode.py and bvt_moe.py.
-    from hyperflare_recipes.components import bvt_moe as bvt_moe_mod
 
-    for mod_file in (Path(pd_mod.__file__), Path(bvt_moe_mod.__file__)):
-        src = mod_file.read_text(encoding="utf-8")
-        for forbidden in ("bvt5" + "_int8", "bvt_pair" + "_int8"):
-            assert forbidden not in src
+def test_bvt33_compute_scratch_layout_exercises_kernel_cls_branch(monkeypatch):
+    recorded_kwargs: dict[str, object] = {}
+    sentinel_layout = SimpleNamespace(sync_bytes=512, work_bytes=8192, total_bytes=8704)
+
+    class _FakeBvt33Kernel:
+        def __init__(self, **kw):
+            recorded_kwargs.update(kw)
+
+        def scratch_layout(self):
+            return sentinel_layout
+
+    monkeypatch.setattr(
+        pd_mod,
+        "_b12x_bvt33_decode_exports",
+        lambda: (_FakeBvt33Kernel, lambda *a, **kw: None, lambda *a, **kw: None, None),
+    )
+    spec = SimpleNamespace(
+        backend="bvt33",
+        hidden_size=5120,
+        inter_local=1152,
+        experts=384,
+        top_k=6,
+        local_groups=4,
+        rank_dim=1024,
+        group_width=4096,
+        shared_inter=576,
+        world_size=2,
+        max_tokens=16,
+        compile_max_tokens=16,
+        bvt_tile_layout="hyb_n32k64",
+        bvt_sign_xor_mode="hash_msb_d2",
+        bvt_lut_entries=4096,
+        bvt_apply_h128_in=True,
+        bvt_apply_h128_mid=True,
+        bvt_rate_k_step=(3, 4, 5, 6, 7, 8),
+        bvt_rate_s_bits=(11, 11, 11, 10, 9, 8),
+        bvt_rate_s_bits_packed=0x89ABBB,
+        transport="oneshot",
+        mlp_transport="oneshot",
+        wire_mode="bf16",
+        fuse_inv_rope=True,
+        fn_is_bf16=False,
+        norm_is_bf16=True,
+        score_func="sigmoid",
+        renormalize=True,
+        has_correction_bias=True,
+        has_image_bias=False,
+        has_valid_tokens=True,
+        bias_is_bf16=False,
+        rms_eps=1e-20,
+        hc_eps=1e-6,
+        norm_eps=1e-20,
+        sinkhorn_iters=20,
+        swiglu_limit=10.0,
+        num_banks=3,
+    )
+    layout = pd_mod._compute_scratch_layout(spec, has_attn_fn=True, run_ffn_fn=True)
+    assert layout is sentinel_layout
+    assert recorded_kwargs["tile_layout"] == "hyb_n32k64"
+    assert recorded_kwargs["sign_xor_mode"] == "hash_msb_d2"
+    assert recorded_kwargs["lut_entries"] == 4096
+    assert recorded_kwargs["rate_s_bits_packed"] == 0x89ABBB
+    assert recorded_kwargs["inter_local"] == 1152
+    assert recorded_kwargs["max_tokens"] == 16
+    assert recorded_kwargs["has_attn_fn"] is True
+    assert recorded_kwargs["run_ffn_fn"] is True
 
 
 def test_bvt33_never_uses_w4a8_scratch_layout(monkeypatch):

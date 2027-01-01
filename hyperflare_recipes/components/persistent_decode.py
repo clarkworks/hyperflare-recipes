@@ -1823,106 +1823,6 @@ def _fake_persistent_w4a8_decode_layer_op(
 
 
 @torch.library.custom_op(
-    "flare::persistent_bvt33_decode_layer",
-    mutates_args=(
-        "scratch",
-        "work_scratch",
-        "resid_out",
-        "next_pre_mix",
-        "next_y_norm",
-        "next_y_fp8",
-        "next_y_sf_rows",
-        "next_y_sf_mma",
-        "stream_mean",
-        "head_hidden",
-    ),
-)
-def _persistent_bvt33_decode_layer_op(
-    attn_out: torch.Tensor,
-    resid_in: torch.Tensor,
-    positions: torch.Tensor | None,
-    cos_sin: torch.Tensor | None,
-    image_mask: torch.Tensor | None,
-    num_valid_tokens: torch.Tensor | None,
-    token_scale: torch.Tensor | None,
-    attn_post_in: torch.Tensor | None,
-    attn_comb_in: torch.Tensor | None,
-    attn_pre_in: torch.Tensor | None,
-    ffn_post_in: torch.Tensor | None,
-    ffn_comb_in: torch.Tensor | None,
-    scratch: torch.Tensor,
-    work_scratch: torch.Tensor,
-    resid_out: torch.Tensor,
-    next_pre_mix: torch.Tensor,
-    next_y_norm: torch.Tensor | None,
-    next_y_fp8: torch.Tensor | None,
-    next_y_sf_rows: torch.Tensor | None,
-    next_y_sf_mma: torch.Tensor | None,
-    stream_mean: torch.Tensor | None,
-    head_hidden: torch.Tensor | None,
-    dependencies: list[torch.Tensor],
-    handle: int,
-) -> None:
-    del dependencies
-    owner = _PERSISTENT_DECODE_OWNERS[int(handle)]
-    owner.run_eager(
-        attn_out=attn_out,
-        resid_in=resid_in,
-        positions=positions,
-        cos_sin=cos_sin,
-        image_mask=image_mask,
-        num_valid_tokens=num_valid_tokens,
-        token_scale=token_scale,
-        attn_post_in=attn_post_in,
-        attn_comb_in=attn_comb_in,
-        attn_pre_in=attn_pre_in,
-        ffn_post_in=ffn_post_in,
-        ffn_comb_in=ffn_comb_in,
-        scratch=scratch,
-        work_scratch=work_scratch,
-        p8_scratch=None,
-        resid_out=resid_out,
-        next_pre_mix=next_pre_mix,
-        next_y_norm=next_y_norm,
-        next_y_fp8=next_y_fp8,
-        next_y_sf_rows=next_y_sf_rows,
-        next_y_sf_mma=next_y_sf_mma,
-        stream_mean=stream_mean,
-        head_hidden=head_hidden,
-    )
-
-
-@_persistent_bvt33_decode_layer_op.register_fake
-def _fake_persistent_bvt33_decode_layer_op(
-    attn_out,
-    resid_in,
-    positions,
-    cos_sin,
-    image_mask,
-    num_valid_tokens,
-    token_scale,
-    attn_post_in,
-    attn_comb_in,
-    attn_pre_in,
-    ffn_post_in,
-    ffn_comb_in,
-    scratch,
-    work_scratch,
-    resid_out,
-    next_pre_mix,
-    next_y_norm,
-    next_y_fp8,
-    next_y_sf_rows,
-    next_y_sf_mma,
-    stream_mean,
-    head_hidden,
-    dependencies,
-    handle,
-):
-    pass
-
-
-@torch.library.custom_op(
     "flare::persistent_trellismx_decode_layer",
     mutates_args=(
         "scratch",
@@ -3328,42 +3228,9 @@ class PreparedPersistentDecodeLayer:
                 dep_list,
                 self.handle,
             )
-        elif self.backend == "bvt33":
-            # Transient BVT33 workspace allocated from PyTorch's shared CUDA graph pool
-            # (reused across sequential layers and buckets with 0 MiB persistent VRAM).
-            work_buf = torch.empty(
-                (max(self.work_scratch_nbytes or int(self.layout.work_bytes), 1),),
-                dtype=torch.uint8,
-                device=dev,
-            )
-            _persistent_bvt33_decode_layer_op(
-                attn_out,
-                resid_in,
-                positions if self.fuse_inv_rope else None,
-                cos_sin if self.fuse_inv_rope else None,
-                image_mask if self.has_image_bias else None,
-                num_valid_tokens if self.has_valid_tokens else None,
-                token_scale if self.has_token_scale else None,
-                attn_post_in if not self.has_attn_fn else None,
-                attn_comb_in if not self.has_attn_fn else None,
-                attn_pre_in if not self.has_attn_fn else None,
-                ffn_post_in if not self.run_ffn_fn else None,
-                ffn_comb_in if not self.run_ffn_fn else None,
-                self.scratch,
-                work_buf,
-                resid_out,
-                next_pre_mix,
-                next_y_norm,
-                next_y_fp8,
-                next_y_sf_rows,
-                next_y_sf_mma,
-                stream_mean,
-                head_hidden,
-                dep_list,
-                self.handle,
-            )
         else:
-            # Transient W4A8 workspace allocated from PyTorch's shared CUDA graph pool
+            # Single-launch W4A8 and BVT33 backends share identical AOT op schema and
+            # allocate transient workspace from PyTorch's shared CUDA graph pool
             # (reused across sequential layers and buckets with 0 MiB persistent VRAM).
             work_buf = torch.empty(
                 (max(self.work_scratch_nbytes or int(self.layout.work_bytes), 1),),

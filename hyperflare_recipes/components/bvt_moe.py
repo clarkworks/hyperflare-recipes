@@ -15,7 +15,7 @@ import dataclasses
 import gc
 import hashlib
 import json
-import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,6 +23,7 @@ from typing import Any
 import torch
 from safetensors import safe_open
 
+from ignition.preparation.host_memory import release_page_cache
 from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
@@ -116,7 +117,7 @@ class BvtCheckpointSource:
                 "(online TP re-sharding is not enabled for standalone BVT checkpoints)"
             )
 
-    def require_shard(self, layer: int, rank: int) -> BvtLayerShardEntry:
+    def require_shard(self, layer: int, rank: int, *, verify_file: bool = True) -> BvtLayerShardEntry:
         """Return validated shard entry or raise ``FileNotFoundError`` (zero silent fallback)."""
         key = (int(layer), int(rank))
         entry = self.shards.get(key)
@@ -125,12 +126,13 @@ class BvtCheckpointSource:
                 f"BVT checkpoint {self.root_dir} declares quant_method=bvt but is missing "
                 f"routed MoE shard for layer={key[0]}, rank={key[1]} in bvt_manifest.json"
             )
-        shard_path = self.root_dir / entry.file
-        if not shard_path.is_file():
-            raise FileNotFoundError(
-                f"BVT checkpoint {self.root_dir} is missing safetensors file {shard_path} "
-                f"for layer={key[0]}, rank={key[1]}"
-            )
+        if verify_file:
+            shard_path = self.root_dir / entry.file
+            if not shard_path.is_file():
+                raise FileNotFoundError(
+                    f"BVT checkpoint {self.root_dir} is missing safetensors file {shard_path} "
+                    f"for layer={key[0]}, rank={key[1]}"
+                )
         return entry
 
 
@@ -148,6 +150,12 @@ def _checkpoint_file(root: Path, declared: object, *, label: str) -> Path:
     return root / name
 
 
+def _parse_positive_tp_degree(val: object, *, source_label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise ValueError(f"Invalid tp_degree={val!r} in {source_label}")
+    return int(val)
+
+
 def _is_pair8k_manifest(codec_contract: str, fmt: str, codebook: str) -> bool:
     if codec_contract:
         return codec_contract in _SUPPORTED_CODEC_CONTRACTS
@@ -157,14 +165,16 @@ def _is_pair8k_manifest(codec_contract: str, fmt: str, codebook: str) -> bool:
 def detect_bvt_checkpoint(
     checkpoint_dir: Path | str,
     *,
-    expected_layers: tuple[int, ...] | list[int] | None = None,
+    expected_layers: Iterable[int] | None = None,
     world_size: int | None = None,
+    verify_files: bool = True,
 ) -> BvtCheckpointSource | None:
     """Auto-detect and fail-closed validate a standalone HF BVT checkpoint.
 
     Returns ``None`` only when ``config.json`` does NOT declare ``quant_method == "bvt"``.
-    Once ``quant_method == "bvt"`` is declared, any missing manifest, missing shard file,
-    unsupported format, or ``tp_degree`` mismatch raises immediately.
+    Once ``quant_method == "bvt"`` is declared, any missing manifest, missing shard file
+    (when ``verify_files=True``), unsupported format, or ``tp_degree`` mismatch raises
+    immediately.
     """
     root = Path(checkpoint_dir)
     cfg_path = root / "config.json"
@@ -185,11 +195,23 @@ def detect_bvt_checkpoint(
 
     manifest_bytes = manifest_path.read_bytes()
     manifest = json.loads(manifest_bytes.decode("utf-8"))
-    codec_contract = str(
-        manifest.get("codec_contract") or qcfg.get("codec_contract") or ""
-    ).strip()
+    m_contract = str(manifest.get("codec_contract") or "").strip()
+    q_contract = str(qcfg.get("codec_contract") or "").strip()
     fmt = str(manifest.get("format") or qcfg.get("format") or "")
     codebook = str(manifest.get("codebook") or qcfg.get("codebook") or "")
+    for declared_contract in (m_contract, q_contract):
+        if declared_contract and declared_contract not in _SUPPORTED_CODEC_CONTRACTS:
+            raise ValueError(
+                f"Unsupported BVT checkpoint codec_contract={declared_contract!r}, format={fmt!r}, "
+                f"codebook={codebook!r} in {manifest_path}; expected codec_contract in "
+                f"{sorted(_SUPPORTED_CODEC_CONTRACTS)} or format in {sorted(_SUPPORTED_PAIR8K_FORMATS)}"
+            )
+    if m_contract and q_contract and m_contract != q_contract:
+        raise ValueError(
+            f"Conflicting codec_contract: {manifest_path} declares {m_contract!r}, "
+            f"but {cfg_path} declares {q_contract!r}"
+        )
+    codec_contract = m_contract or q_contract
     if not _is_pair8k_manifest(codec_contract, fmt, codebook):
         raise ValueError(
             f"Unsupported BVT checkpoint codec_contract={codec_contract!r}, format={fmt!r}, "
@@ -198,9 +220,26 @@ def detect_bvt_checkpoint(
         )
     resolved_contract = codec_contract or "bvt_pair_e4m3_v1"
 
-    tp_degree = int(manifest.get("tp_degree") or qcfg.get("tp_degree") or 0)
-    if tp_degree <= 0:
-        raise ValueError(f"Invalid tp_degree={tp_degree} in {manifest_path}")
+    raw_m_tp = manifest.get("tp_degree")
+    raw_q_tp = qcfg.get("tp_degree")
+    m_tp = (
+        _parse_positive_tp_degree(raw_m_tp, source_label=str(manifest_path))
+        if raw_m_tp is not None
+        else None
+    )
+    q_tp = (
+        _parse_positive_tp_degree(raw_q_tp, source_label=str(cfg_path))
+        if raw_q_tp is not None
+        else None
+    )
+    if m_tp is not None and q_tp is not None and m_tp != q_tp:
+        raise ValueError(
+            f"Conflicting tp_degree: {manifest_path} declares {m_tp}, "
+            f"but {cfg_path} declares {q_tp}"
+        )
+    tp_degree = m_tp if m_tp is not None else q_tp
+    if tp_degree is None:
+        raise ValueError(f"Missing tp_degree in {manifest_path}")
 
     raw_shards = manifest.get("shards")
     if not isinstance(raw_shards, list) or not raw_shards:
@@ -287,16 +326,18 @@ def detect_bvt_checkpoint(
     )
     for li in check_layers:
         for rk in ranks:
-            source.require_shard(li, rk)
+            source.require_shard(li, rk, verify_file=verify_files)
     return source
 
 
-def estimate_bvt_rank_bytes(source: BvtCheckpointSource, *, rank: int = 0) -> int:
+def estimate_bvt_rank_bytes(
+    source: BvtCheckpointSource, *, rank: int = 0, verify_files: bool = True
+) -> int:
     """Return exact total resident byte size of all BVT routed expert tensors on one TP rank."""
     rk = int(rank)
     total = 0
     for li in source.layers:
-        entry = source.require_shard(li, rk)
+        entry = source.require_shard(li, rk, verify_file=verify_files)
         meta = source.resolve_shard_meta(entry)
         ledger = meta.get("byte_ledger")
         if isinstance(ledger, dict) and ledger.get("total_resident_bytes"):
@@ -309,19 +350,71 @@ def estimate_bvt_rank_bytes(source: BvtCheckpointSource, *, rank: int = 0) -> in
                 lut_bytes = lut_entries * 2 * num_luts
             total += int(ledger["total_resident_bytes"]) + lut_bytes
         else:
-            total += (source.root_dir / entry.file).stat().st_size
+            shard_path = source.root_dir / entry.file
+            if verify_files or shard_path.is_file():
+                total += shard_path.stat().st_size
     return total
 
 
-def _drop_page_cache(path: Path) -> None:
-    try:
-        fd = os.open(str(path), os.O_RDONLY)
-        try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
+def _persist_bvt_prepared_fields(
+    prepared,
+    *,
+    staged_persistent_ids: set[int],
+) -> object:
+    """Persist any remaining CUDA tensors on ``prepared`` by object identity without scale aliasing."""
+    persisted: dict[int, torch.Tensor] = {}
+
+    def _persist_tensor(t: torch.Tensor) -> torch.Tensor:
+        tid = id(t)
+        if tid in staged_persistent_ids:
+            return t
+        cached = persisted.get(tid)
+        if cached is not None:
+            return cached
+        pt = persistent_copy(t)
+        record_numeric_tensor(pt)
+        persisted[tid] = pt
+        return pt
+
+    impl = prepared._impl
+    rep = getattr(impl, "representation", None)
+    rep_updated = rep
+    if rep is not None:
+        val = getattr(rep, "value", None)
+        if val is not None and dataclasses.is_dataclass(val):
+            val_updates: dict[str, Any] = {}
+            for f in dataclasses.fields(val):
+                field_val = getattr(val, f.name)
+                if isinstance(field_val, torch.Tensor) and field_val.is_cuda:
+                    val_updates[f.name] = _persist_tensor(field_val)
+                elif f.name == "boundary" and dataclasses.is_dataclass(field_val):
+                    b_updates = {}
+                    for bf in dataclasses.fields(field_val):
+                        b_val = getattr(field_val, bf.name)
+                        if isinstance(b_val, torch.Tensor) and b_val.is_cuda:
+                            b_updates[bf.name] = _persist_tensor(b_val)
+                    if b_updates:
+                        val_updates[f.name] = dataclasses.replace(field_val, **b_updates)
+            if val_updates:
+                rep_updated = dataclasses.replace(
+                    rep, value=dataclasses.replace(val, **val_updates)
+                )
+
+    impl_updates: dict[str, Any] = {}
+    if dataclasses.is_dataclass(impl):
+        for f in dataclasses.fields(impl):
+            if f.name in ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale", "representation"):
+                continue
+            field_val = getattr(impl, f.name)
+            if isinstance(field_val, torch.Tensor) and field_val.is_cuda:
+                impl_updates[f.name] = _persist_tensor(field_val)
+    if rep_updated is not rep:
+        impl_updates["representation"] = rep_updated
+    if impl_updates:
+        prepared = dataclasses.replace(
+            prepared, _impl=dataclasses.replace(impl, **impl_updates)
+        )
+    return prepared
 
 
 def load_bvt_pair8k_layer(
@@ -359,19 +452,35 @@ def load_bvt_pair8k_layer(
         "w2_expert_rates": torch.uint8,
         "w2_row_scales": torch.float16,
     }
+    _CASTABLE_SCALE_BANKS = frozenset({"w1_row_scales", "w2_row_scales"})
     staged_tensors: dict[str, torch.Tensor] = {}
+    staged_persistent_ids: set[int] = set()
     with safe_open(str(shard_path), framework="pt", device="cpu") as fh:
         for raw_k, hf_k in entry.key_mapping.items():
             t_cpu = fh.get_tensor(hf_k)
             target_dt = _PERSISTENT_SHARD_DTYPES.get(raw_k)
-            if target_dt is not None and torch.device(device).type == "cuda":
-                if t_cpu.dtype != target_dt or not t_cpu.is_contiguous():
-                    t_cpu = t_cpu.to(dtype=target_dt).contiguous()
-                pt = persistent_empty(t_cpu.shape, target_dt, device)
-                pt.copy_(t_cpu)
-                record_numeric_tensor(pt)
-                staged_tensors[raw_k] = pt
-                del t_cpu
+            if target_dt is not None:
+                if t_cpu.dtype != target_dt:
+                    # Row scales may be exported in FP32 and narrowed to FP16 for runtime kernels;
+                    # all other bank dtypes must match the shard schema fail-closed.
+                    if raw_k in _CASTABLE_SCALE_BANKS and t_cpu.dtype == torch.float32:
+                        t_cpu = t_cpu.to(dtype=target_dt)
+                    else:
+                        raise ValueError(
+                            f"BVT shard {shard_path} tensor {raw_k!r} ({hf_k!r}) has dtype "
+                            f"{t_cpu.dtype}, expected {target_dt}"
+                        )
+                if not t_cpu.is_contiguous():
+                    t_cpu = t_cpu.contiguous()
+                if torch.device(device).type == "cuda":
+                    pt = persistent_empty(t_cpu.shape, target_dt, device)
+                    pt.copy_(t_cpu)
+                    record_numeric_tensor(pt)
+                    staged_tensors[raw_k] = pt
+                    staged_persistent_ids.add(id(pt))
+                    del t_cpu
+                else:
+                    staged_tensors[raw_k] = t_cpu
             else:
                 staged_tensors[raw_k] = t_cpu
 
@@ -419,18 +528,20 @@ def load_bvt_pair8k_layer(
             swiglu_limit=clamp_val,
         )
         runtime.sidecar_manifest_sha256 = source.manifest_sha256
-        del staged_tensors
 
-        # Persist remaining small runtime tensors (LUT + boundary vectors) into CoreStorage.
+        # Persist any runtime tensor not already backed by a pre-staged CoreStorage allocation
+        # (checked by tensor object identity, not attribute name, in case the runtime repacks).
         for attr in runtime.persistent_tensors:
-            if attr in _PERSISTENT_SHARD_DTYPES and torch.device(device).type == "cuda":
-                continue
             old_t = getattr(runtime, attr, None)
             if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
+                if id(old_t) in staged_persistent_ids:
+                    continue
                 pt = persistent_copy(old_t)
                 record_numeric_tensor(pt)
+                staged_persistent_ids.add(id(pt))
                 setattr(runtime, attr, pt)
                 del old_t
+        del staged_tensors
 
         prepared = prepare_trellismx_bvt32_experts(
             runtime,
@@ -438,27 +549,11 @@ def load_bvt_pair8k_layer(
             top_k=int(top_k),
             global_intermediate_size=int(global_intermediate_size),
         )
-
-        impl = prepared._impl
-        rep = getattr(impl, "representation", None)
-        if rep is not None:
-            val = rep.value
-            unit_p = persistent_copy(val.w13_global_scale)
-            record_numeric_tensor(unit_p)
-            val = dataclasses.replace(val, w13_global_scale=unit_p, w2_global_scale=unit_p)
-            rep = dataclasses.replace(rep, value=val)
-            impl = dataclasses.replace(
-                impl,
-                a1_gscale=unit_p,
-                a2_gscale=unit_p,
-                w1_alphas=unit_p,
-                w2_alphas=unit_p,
-                representation=rep,
-            )
-            prepared = dataclasses.replace(prepared, _impl=impl)
-            del val, rep, impl, unit_p
+        prepared = _persist_bvt_prepared_fields(
+            prepared, staged_persistent_ids=staged_persistent_ids
+        )
         gc.collect()
 
-    _drop_page_cache(shard_path)
+    release_page_cache((shard_path,))
     gc.collect()
     return prepared

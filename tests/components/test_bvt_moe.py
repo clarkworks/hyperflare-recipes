@@ -568,3 +568,461 @@ def test_hugging_face_cache_symlinks_are_accepted(tmp_path: Path) -> None:
         path.symlink_to(Path("../../blobs") / str(i))
     source = detect_bvt_checkpoint(root)
     assert source is not None and source.layers == (3, 4)
+
+
+def test_bvt_tp_degree_and_config_validation_fail_closed(tmp_path: Path) -> None:
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        ModelConfig,
+        QUALIFIED_ENCODER_SCHEDULE,
+        TEXT_GEOMETRY,
+    )
+
+    # 1. Explicit tp_degree=0 in manifest must NOT silently fall back to config.json tp_degree.
+    root_zero = tmp_path / "zero_tp"
+    _write_fake_bvt_checkpoint(root_zero, tp_degree=2)
+    m_path = root_zero / "bvt_manifest.json"
+    m = json.loads(m_path.read_text(encoding="utf-8"))
+    m["tp_degree"] = 0
+    m_path.write_text(json.dumps(m), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid tp_degree=0"):
+        detect_bvt_checkpoint(root_zero)
+
+    # 2. Boolean tp_degree is rejected.
+    root_bool = tmp_path / "bool_tp"
+    _write_fake_bvt_checkpoint(root_bool, tp_degree=1)
+    m_path_b = root_bool / "bvt_manifest.json"
+    mb = json.loads(m_path_b.read_text(encoding="utf-8"))
+    mb["tp_degree"] = True
+    m_path_b.write_text(json.dumps(mb), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid tp_degree=True"):
+        detect_bvt_checkpoint(root_bool)
+
+    # 3. Conflicting manifest vs config.json tp_degree fails closed.
+    root_conflict = tmp_path / "conflict_tp"
+    _write_fake_bvt_checkpoint(root_conflict, tp_degree=2)
+    cfg_path = root_conflict / "config.json"
+    c = json.loads(cfg_path.read_text(encoding="utf-8"))
+    c["quantization_config"]["tp_degree"] = 4
+    cfg_path.write_text(json.dumps(c), encoding="utf-8")
+    with pytest.raises(ValueError, match="Conflicting tp_degree"):
+        detect_bvt_checkpoint(root_conflict)
+
+    # 4. ModelConfig.from_dict rejects invalid weight_block_size / scale_fmt and aligns codec_contract.
+    text_cfg = {**TEXT_GEOMETRY, **QUALIFIED_ENCODER_SCHEDULE}
+    base = {
+        "model_type": "deepseek_v41",
+        "architectures": ["DeepseekV41ForCausalLM"],
+        "text_config": text_cfg,
+    }
+    # Omitted codec_contract allowed when format/codebook identifies PAIR8K.
+    inferred = ModelConfig.from_dict({
+        **base,
+        "quantization_config": {
+            "quant_method": "bvt",
+            "format": "bvt_v4_n32k64",
+            "codebook": "hyb_e4m3",
+            "tp_degree": 2,
+        },
+    })
+    assert inferred.quantization["quant_method"] == "bvt"
+
+    for bad_qcfg, pattern in (
+        (
+            {"quant_method": "bvt", "codec_contract": "bvt_pair_e4m3_v1", "weight_block_size": [128, 128]},
+            "weight_block_size",
+        ),
+        (
+            {"quant_method": "bvt", "codec_contract": "bvt_pair_e4m3_v1", "weight_block_size": None},
+            "weight_block_size",
+        ),
+        (
+            {"quant_method": "bvt", "codec_contract": "bvt_pair_e4m3_v1", "scale_fmt": "fp32"},
+            "scale_fmt",
+        ),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            ModelConfig.from_dict({**base, "quantization_config": bad_qcfg})
+
+
+def test_bvt_admission_offload_sm103_missing_layer_remote_hf_and_cache_identity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+    from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+        PreparationConfig,
+        SM103Config,
+        _preparation_identity_payload,
+        _resolve_resident_canonical_offload_params,
+    )
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        ModelConfig,
+        QUALIFIED_ENCODER_SCHEDULE,
+        TEXT_GEOMETRY,
+    )
+    from hyperflare_recipes.recipes.deepseek41.recipe import (
+        DeepSeek41Parameters,
+        RECIPE,
+        _inspect_trellismx_replacement,
+    )
+    from hyperflare_recipes.recipes.deepseek41.weights import DeepSeekWeightLoader
+
+    # 1. Remote HF metadata-only resolution (no local shards, no manifest) succeeds without FileNotFoundError.
+    remote_meta = tmp_path / "remote_meta_only"
+    remote_meta.mkdir()
+    (remote_meta / "config.json").write_text(
+        json.dumps({
+            "model_type": "deepseek_v41",
+            "architectures": ["DeepseekV41ForCausalLM"],
+            "quantization_config": {
+                "quant_method": "bvt",
+                "codec_contract": "bvt_pair_e4m3_v1",
+                "tp_degree": 2,
+            },
+        }),
+        encoding="utf-8",
+    )
+    inspected_remote = _inspect_trellismx_replacement(remote_meta, RECIPE.checkpoints[0])
+    assert inspected_remote is not None
+    assert inspected_remote.bvt_tp_degree == 2
+
+    # Remote HF metadata with bvt_manifest.json present but shard .safetensors not downloaded yet.
+    remote_manifest_only = tmp_path / "remote_manifest_only"
+    _write_fake_bvt_checkpoint(
+        remote_manifest_only, layers=(0, 1), tp_degree=2, omit_file_for=(1, 1)
+    )
+    inspected_m = _inspect_trellismx_replacement(remote_manifest_only, RECIPE.checkpoints[0])
+    assert inspected_m is not None
+    assert inspected_m.bvt_tp_degree == 2
+    assert inspected_m.trellismx_sidecar_bytes == 2 * 2 * (1024 + 8192)
+
+    # Local directory checkpoint with missing shard file fails closed with UsageError.
+    local_replacement = replace(RECIPE.checkpoints[0], repository=str(remote_manifest_only))
+    with pytest.raises(UsageError, match="bvt_layer_01_r1.safetensors"):
+        _inspect_trellismx_replacement(remote_manifest_only, local_replacement)
+
+    # 2. Offload, extents_dir, SM103, and lcm_shards auto-extents reject / exclude BVT.
+    gpu_sm120_0 = SimpleNamespace(
+        index=0, capability=(12, 0), total_bytes=96 << 30, free_bytes=90 << 30, integrated=False
+    )
+    gpu_sm120_1 = SimpleNamespace(
+        index=1, capability=(12, 0), total_bytes=96 << 30, free_bytes=90 << 30, integrated=False
+    )
+    gpu_sm103_0 = SimpleNamespace(
+        index=0, capability=(10, 3), total_bytes=180 << 30, free_bytes=170 << 30, integrated=False
+    )
+    gpu_sm103_1 = SimpleNamespace(
+        index=1, capability=(10, 3), total_bytes=180 << 30, free_bytes=170 << 30, integrated=False
+    )
+    params_offload = DeepSeek41Parameters(
+        tiered_moe_offload=TieredMoeOffloadParameters(enabled=True)
+    )
+    ctx_offload = ParameterContext(
+        recipe=RECIPE, checkpoint=inspected_remote, root=params_offload, gpus=(gpu_sm120_0, gpu_sm120_1), world_size=2
+    )
+    with pytest.raises(UsageError, match="--enable-offload is not supported for DeepSeek V4.1 BVT"):
+        params_offload.validate(ctx_offload)
+
+    params_ext = DeepSeek41Parameters(
+        tiered_moe_offload=TieredMoeOffloadParameters(extents_dir="/tmp/fake_extents")
+    )
+    ctx_ext = ParameterContext(
+        recipe=RECIPE, checkpoint=inspected_remote, root=params_ext, gpus=(gpu_sm120_0, gpu_sm120_1), world_size=2
+    )
+    with pytest.raises(UsageError, match="--offload-extents-dir is not supported for DeepSeek V4.1 BVT"):
+        params_ext.validate(ctx_ext)
+
+    params_plain = DeepSeek41Parameters()
+    ctx_sm103_host = ParameterContext(
+        recipe=RECIPE, checkpoint=inspected_remote, root=params_plain, gpus=(gpu_sm103_0, gpu_sm103_1), world_size=2
+    )
+    with pytest.raises(UsageError, match="not supported on SM103"):
+        params_plain.filter_world_sizes((1, 2, 4), ctx_sm103_host)
+    with pytest.raises(UsageError, match="not supported on SM103"):
+        params_plain.validate(ctx_sm103_host)
+    ctx_sm103_probe = ParameterContext(
+        recipe=RECIPE, checkpoint=inspected_remote, root=params_plain, gpus=(gpu_sm103_0,), world_size=1
+    )
+    assert params_plain.adjust_headroom_bytes(8 << 30, ctx_sm103_probe) > gpu_sm103_0.free_bytes
+
+    # PreparationConfig rejects SM103 and shared extents for BVT (SM103 cannot override bvt_tp_degree).
+    from hyperflare_recipes.components.expert_placement import ExpertPlacement
+    from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
+
+    params_sm103 = DeepSeek41Parameters(
+        expert_scale_compression=ExpertScaleCompressionParameters(encoding=None),
+        row_shard_prefill=False,
+        row_shard_attention=False,
+        packed_prefill=False,
+    )
+    sm103_cfg = SM103Config((("layers.0.ffn", ExpertPlacement(4, (0, 1), (2, 3))),))
+    with pytest.raises(ValueError, match="do not support SM103"):
+        PreparationConfig(
+            parameters=params_sm103,
+            devices=(0,),
+            sm103=sm103_cfg,
+            kernel_cache=tmp_path,
+            bvt_tp_degree=2,
+        )
+    with pytest.raises(ValueError, match="do not support tiered MoE offload"):
+        PreparationConfig(
+            parameters=params_offload,
+            devices=(0, 1),
+            is_sm121=False,
+            bvt_tp_degree=2,
+        )
+
+    # _resolve_resident_canonical_offload_params excludes BVT when lcm_shards > 1.
+    base_off = TieredMoeOffloadParameters()
+    resolved_off = _resolve_resident_canonical_offload_params(
+        base_off,
+        lcm_shards=2,
+        lcm_atom_dir=tmp_path,
+        tmx_source=None,
+        device_capability=(12, 0),
+        is_bvt=True,
+    )
+    assert resolved_off is base_off
+    assert resolved_off.extents_dir is None
+
+    # 3. weights.load_experts fails closed when layer is None or missing (never falls through to MXFP4).
+    text_cfg = {**TEXT_GEOMETRY, **QUALIFIED_ENCODER_SCHEDULE, "swiglu_limit": 10.0}
+    mcfg = ModelConfig.from_dict({
+        "model_type": "deepseek_v41",
+        "architectures": ["DeepseekV41ForCausalLM"],
+        "text_config": text_cfg,
+        "quantization_config": {"quant_method": "bvt", "codec_contract": "bvt_pair_e4m3_v1", "tp_degree": 2},
+    })
+    ckpt_one = tmp_path / "bvt_one_layer"
+    _write_fake_bvt_checkpoint(ckpt_one, layers=(0,), tp_degree=2)
+    bvt_src = detect_bvt_checkpoint(ckpt_one, expected_layers=(0,), world_size=2)
+    loader = DeepSeekWeightLoader.__new__(DeepSeekWeightLoader)
+    loader.config = mcfg
+    loader._bvt_source = bvt_src
+    loader.trellismx_source = None
+    loader.shard = SimpleNamespace(rank=0, world_size=2)
+    loader.device = __import__("torch").device("cpu")
+    loader.load_mxfp4_experts = lambda *a, **kw: (_ for _ in ()).throw(
+        AssertionError("BVT must never silently fall through to load_mxfp4_experts")
+    )
+    with pytest.raises(ValueError, match="requires layer index"):
+        loader.load_experts(["layers.0.ffn.experts.0"], (0, 1152), layer=None, draft=False)
+    with pytest.raises(FileNotFoundError, match="layer=1"):
+        loader.load_experts(["layers.1.ffn.experts.0"], (0, 1152), layer=1, draft=False)
+
+    # 4. _preparation_identity_payload incorporates bvt_manifest_sha256.
+    p1 = _preparation_identity_payload({"a": 1}, ["h0"], world_size=2, bvt_manifest_sha256="1" * 64)
+    p2 = _preparation_identity_payload({"a": 1}, ["h0"], world_size=2, bvt_manifest_sha256="2" * 64)
+    assert p1["bvt_manifest_sha256"] == "1" * 64
+    assert p1 != p2
+
+
+def test_load_bvt_pair8k_layer_persists_by_identity_and_preserves_distinct_scales(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from contextlib import nullcontext
+    from dataclasses import dataclass
+    import sys
+    from types import ModuleType
+    import torch
+    from safetensors.torch import save_file
+
+    from hyperflare_recipes.components import bvt_moe as bvt_moe_mod
+    from hyperflare_recipes.components.tiered_moe import packer as packer_mod
+
+    root = tmp_path / "load_layer_ckpt"
+    root.mkdir()
+    shard_name = "bvt_layer_00_r0.safetensors"
+    prefix = "l0_r0"
+    shard_tensors = {
+        f"{prefix}.w1_codes": torch.arange(16, dtype=torch.uint8),
+        f"{prefix}.w1_expert_offsets": torch.zeros((2,), dtype=torch.int64),
+        f"{prefix}.w1_expert_rates": torch.zeros((2,), dtype=torch.uint8),
+        # FP32 row scales intentionally narrow to FP16.
+        f"{prefix}.w1_row_scales": torch.ones((2, 8), dtype=torch.float32),
+        f"{prefix}.w2_codes": torch.arange(16, dtype=torch.uint8),
+        f"{prefix}.w2_expert_offsets": torch.zeros((2,), dtype=torch.int64),
+        f"{prefix}.w2_expert_rates": torch.zeros((2,), dtype=torch.uint8),
+        f"{prefix}.w2_row_scales": torch.full((2, 8), 2.0, dtype=torch.float16),
+        f"{prefix}.codebook_lut_u16": torch.zeros((8,), dtype=torch.uint16),
+    }
+    save_file(shard_tensors, str(root / shard_name))
+    (root / "config.json").write_text(
+        json.dumps({
+            "quantization_config": {
+                "quant_method": "bvt",
+                "codec_contract": "bvt_pair_e4m3_v1",
+                "tp_degree": 1,
+                "bvt_manifest": "bvt_manifest.json",
+            }
+        }),
+        encoding="utf-8",
+    )
+    (root / "bvt_manifest.json").write_text(
+        json.dumps({
+            "codec_contract": "bvt_pair_e4m3_v1",
+            "tp_degree": 1,
+            "shards": [
+                {
+                    "layer": 0,
+                    "rank": 0,
+                    "file": shard_name,
+                    "key_mapping": {
+                        k: f"{prefix}.{k}"
+                        for k in (
+                            "w1_codes",
+                            "w1_expert_offsets",
+                            "w1_expert_rates",
+                            "w1_row_scales",
+                            "w2_codes",
+                            "w2_expert_offsets",
+                            "w2_expert_rates",
+                            "w2_row_scales",
+                            "codebook_lut_u16",
+                        )
+                    },
+                    "meta": {"num_experts": 2, "hidden_in": 8, "intermediate": 4},
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    src = detect_bvt_checkpoint(root, expected_layers=(0,), world_size=1)
+    assert src is not None
+
+    # Fake CUDA-flagged CPU tensor subclass so we can test CUDA persistence paths pure-CPU.
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def _as_fake_cuda(t: torch.Tensor) -> _FakeCudaTensor:
+        return t.as_subclass(_FakeCudaTensor)
+
+    persisted_copies: list[torch.Tensor] = []
+    recorded: list[torch.Tensor] = []
+    released_paths: list[tuple[Path, ...]] = []
+
+    def _fake_persistent_empty(shape, dtype, _device):
+        return _as_fake_cuda(torch.empty(shape, dtype=dtype))
+
+    def _fake_persistent_copy(t: torch.Tensor):
+        out = _as_fake_cuda(t.detach().clone())
+        persisted_copies.append(out)
+        return out
+
+    monkeypatch.setattr(bvt_moe_mod, "persistent_empty", _fake_persistent_empty)
+    monkeypatch.setattr(bvt_moe_mod, "persistent_copy", _fake_persistent_copy)
+    monkeypatch.setattr(bvt_moe_mod, "record_numeric_tensor", lambda t: recorded.append(t))
+    monkeypatch.setattr(bvt_moe_mod, "release_page_cache", lambda paths: released_paths.append(tuple(paths)))
+    monkeypatch.setattr(packer_mod, "layer_transient_scope", lambda: nullcontext())
+
+    # Fake runtime that keeps w1_codes as the pre-staged object, but REPLACES w2_codes
+    # with a fresh tensor (testing identity-based persistence instead of name-based skipping!).
+    class _FakeRuntime:
+        persistent_tensors = ("w1_codes", "w2_codes", "pair8k_lut_u8")
+
+        def __init__(self, tensors, meta, **_kw):
+            self.w1_codes = tensors["w1_codes"]  # untouched pre-staged tensor
+            self.w2_codes = _as_fake_cuda(tensors["w2_codes"].clone())  # repacked replacement!
+            self.pair8k_lut_u8 = _as_fake_cuda(torch.ones((8,), dtype=torch.uint8))
+            self.meta = meta
+
+    @dataclass(frozen=True)
+    class _FakeRepVal:
+        w13_global_scale: torch.Tensor
+        w2_global_scale: torch.Tensor
+
+    @dataclass(frozen=True)
+    class _FakeRep:
+        value: _FakeRepVal
+
+    @dataclass(frozen=True)
+    class _FakeImpl:
+        w1_fp4: torch.Tensor
+        a1_gscale: torch.Tensor
+        a2_gscale: torch.Tensor
+        w1_alphas: torch.Tensor
+        w2_alphas: torch.Tensor
+        representation: _FakeRep
+
+    @dataclass(frozen=True)
+    class _FakePrepared:
+        runtime: _FakeRuntime
+        _impl: _FakeImpl
+
+    w13_s = _as_fake_cuda(torch.tensor([1.25], dtype=torch.float32))
+    w2_s = _as_fake_cuda(torch.tensor([2.50], dtype=torch.float32))
+    a1_s = _as_fake_cuda(torch.tensor([3.75], dtype=torch.float32))
+    a2_s = _as_fake_cuda(torch.tensor([4.50], dtype=torch.float32))
+
+    def _fake_prepare(runtime, _meta, **_kw):
+        rep = _FakeRep(value=_FakeRepVal(w13_global_scale=w13_s, w2_global_scale=w2_s))
+        impl = _FakeImpl(
+            w1_fp4=runtime.w1_codes,
+            a1_gscale=a1_s,
+            a2_gscale=a2_s,
+            w1_alphas=w13_s,  # intentionally shares identity with w13_global_scale
+            w2_alphas=w2_s,  # intentionally distinct from w13_global_scale
+            representation=rep,
+        )
+        return _FakePrepared(runtime=runtime, _impl=impl)
+
+    fake_bvt33_rt_mod = ModuleType("b12x.moe._shared.p8.bvt33.runtime")
+    fake_bvt33_rt_mod.Bvt33Pair8kNativeTPMoE = _FakeRuntime
+    fake_tmx_p8_mod = ModuleType("b12x.moe.fused_moe.trellismx_p8")
+    fake_tmx_p8_mod.prepare_trellismx_bvt32_experts = _fake_prepare
+    monkeypatch.setitem(sys.modules, "b12x.moe._shared.p8.bvt33.runtime", fake_bvt33_rt_mod)
+    monkeypatch.setitem(sys.modules, "b12x.moe.fused_moe.trellismx_p8", fake_tmx_p8_mod)
+
+    prepared = bvt_moe_mod.load_bvt_pair8k_layer(
+        src,
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=torch.device("cuda", 0),
+        num_experts=2,
+        top_k=1,
+        hidden_size=8,
+        local_intermediate_size=4,
+        global_intermediate_size=4,
+    )
+    # 1. Replaced w2_codes WAS copied into persistent storage (not skipped by attribute name!),
+    #    while untouched pre-staged w1_codes was NOT re-copied.
+    persisted_ids = {id(t) for t in persisted_copies}
+    assert id(prepared.runtime.w2_codes) in persisted_ids
+    assert id(prepared.runtime.w1_codes) not in persisted_ids
+    assert id(prepared.runtime.pair8k_lut_u8) in persisted_ids
+
+    # 2. Distinct global scales / alphas are preserved independently (no blind w13 aliasing),
+    #    while identical source objects (w1_alphas is w13_global_scale) share one copy.
+    val_out = prepared._impl.representation.value
+    assert val_out.w13_global_scale.item() == pytest.approx(1.25)
+    assert val_out.w2_global_scale.item() == pytest.approx(2.50)
+    assert prepared._impl.a1_gscale.item() == pytest.approx(3.75)
+    assert prepared._impl.a2_gscale.item() == pytest.approx(4.50)
+    assert prepared._impl.w1_alphas is val_out.w13_global_scale
+    assert prepared._impl.w2_alphas is val_out.w2_global_scale
+    assert val_out.w13_global_scale is not val_out.w2_global_scale
+    assert released_paths == [(root / shard_name,)]
+
+    # 3. Unexpected shard bank dtype (e.g. int32 for w1_codes) fails closed.
+    bad_tensors = {**shard_tensors, f"{prefix}.w1_codes": torch.zeros((16,), dtype=torch.int32)}
+    save_file(bad_tensors, str(root / shard_name))
+    with pytest.raises(ValueError, match="has dtype torch.int32, expected torch.uint8"):
+        bvt_moe_mod.load_bvt_pair8k_layer(
+            src,
+            layer=0,
+            tp_rank=0,
+            world_size=1,
+            device=torch.device("cpu"),
+            num_experts=2,
+            top_k=1,
+            hidden_size=8,
+            local_intermediate_size=4,
+            global_intermediate_size=4,
+        )

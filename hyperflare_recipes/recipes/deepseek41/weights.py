@@ -551,7 +551,11 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self.expert_scale_compression = expert_scale_compression
         from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
 
-        self._bvt_source = detect_bvt_checkpoint(manifest.snapshot)
+        self._bvt_source = detect_bvt_checkpoint(
+            manifest.snapshot,
+            expected_layers=range(self.config.layers),
+            world_size=shard.world_size,
+        )
         if self.config.is_exl3 or self._bvt_source is not None:
             self.trellismx_source = None
         elif trellismx_source is _UNSET:
@@ -668,7 +672,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         if getattr(self.config, "is_exl3", False):
             return 32
         if (
-            "weight_block_size" not in self.config.quantization
+            self.config.quantization.get("weight_block_size") is None
             and (
                 self._bvt_source is not None
                 or self.config.quantization.get("quant_method") == "bvt"
@@ -934,7 +938,11 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 layer=layer,
                 draft=draft,
             )
-        if not draft and self._bvt_source is not None and layer is not None and layer in self._bvt_source.layers:
+        if not draft and self._bvt_source is not None:
+            if layer is None:
+                raise ValueError(
+                    "load_experts requires layer index when loading standalone BVT checkpoints"
+                )
             from hyperflare_recipes.components.bvt_moe import load_bvt_pair8k_layer
 
             return load_bvt_pair8k_layer(
@@ -1110,6 +1118,10 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         ffn = prefix + ".ffn"
         interval = shard.partition(text["moe_intermediate_size"], alignment=32)
         if not draft and self.tiered_packer is not None:
+            if self._bvt_source is not None:
+                raise ValueError(
+                    "DeepSeek V4.1 standalone BVT checkpoints do not support tiered MoE offload or shared extents"
+                )
             if self.trellismx_source is not None:
                 from .trellismx import (
                     ds41_inline_csf_options,
